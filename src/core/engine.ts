@@ -1,5 +1,6 @@
 import { evaluate, isTrue, parse, type Node, type Value } from "./expr.js";
 import { genericInjects, type Decision, type Member, type VoteOption } from "./facilitator.js";
+import { DEFAULT_MODE, type PlayMode } from "./modes.js";
 import { GROUPS, type Action, type Effects, type Group, type Inject, type Objective, type Phase, type Scenario, type StatusItem, type TextVariant, type Tone } from "./types.js";
 
 export const NOT_YET = 99999;
@@ -29,6 +30,23 @@ export interface ActResult {
   text?: string;
   events: LogEntry[];
 }
+
+export interface DecideMeta {
+  by?: string;
+  rationale?: string;
+  vote?: VoteOption[];
+}
+
+/** Everything a player or facilitator did, in order, so a run can be replayed or taken back a step. */
+export type Command =
+  | { kind: "act"; id: string }
+  | { kind: "decide"; id: string; meta: DecideMeta }
+  | { kind: "wait"; minutes?: number }
+  | { kind: "push"; id: string }
+  | { kind: "custom"; from: string; subject: string; body: string; via: Inject["via"] }
+  | { kind: "begin"; id: string; meta?: DecideMeta }
+  | { kind: "tick"; minutes: number }
+  | { kind: "finish"; text?: string };
 
 export interface Debrief {
   score: number;
@@ -65,6 +83,13 @@ export class Sim {
   decisions: Decision[] = [];
   /** Injects the facilitator pushed, in order. */
   pushed: { time: number; id: string; subject: string; custom: boolean }[] = [];
+  /** How this run is played. */
+  mode: PlayMode = { ...DEFAULT_MODE };
+  /** Real time: the action the team is working on, and when it finishes. */
+  busy?: { action: Action; start: number; end: number };
+  /** Every command so far, for replay and undo. */
+  journal: Command[] = [];
+  private depth = 0;
   private customCount = 0;
   private fired = new Set<string>();
   private cache = new Map<string, Node>();
@@ -114,7 +139,7 @@ export class Sim {
   availableActions(): Action[] {
     if (this.ended) return [];
     return this.scenario.actions
-      .filter((a) => (a.repeatable || !this.done.has(a.id)) && this.test(a.when))
+      .filter((a) => (a.repeatable || !this.done.has(a.id)) && a.id !== this.busy?.action.id && this.test(a.when))
       .sort((a, b) => GROUPS.indexOf(a.group) - GROUPS.indexOf(b.group));
   }
 
@@ -125,51 +150,159 @@ export class Sim {
   }
 
   act(ref: string): ActResult {
+    return this.run({ kind: "act", id: ref }, () => this.actNow(ref), (r) => !!r.action);
+  }
+
+  private actNow(ref: string): ActResult {
     if (this.ended) return { ok: false, error: "The exercise has ended.", events: [] };
+    if (this.busy) return { ok: false, error: `Your team is still working on: ${this.busy.action.label}`, events: [] };
     const action = this.findAction(ref);
-    if (!action) {
-      const exists = this.scenario.actions.find((a) => a.id === ref);
-      const error = exists
-        ? this.done.has(exists.id) && !exists.repeatable
-          ? "You have already done that."
-          : "That action is not available right now."
-        : `There is no action "${ref}". Type actions to see what you can do.`;
-      return { ok: false, error, events: [] };
-    }
+    if (!action) return { ok: false, error: this.unavailable(ref), events: [] };
     const logStart = this.log.length;
     this.advance(action.takes);
     if (this.ended) {
       this.flush();
       return { ok: false, action, error: "The exercise ended before that action could finish.", events: this.log.slice(logStart) };
     }
+    const text = this.complete(action);
+    this.flush();
+    return { ok: true, action, text, events: this.log.slice(logStart) };
+  }
+
+  private unavailable(ref: string): string {
+    const exists = this.scenario.actions.find((a) => a.id === ref);
+    return exists
+      ? this.done.has(exists.id) && !exists.repeatable
+        ? "You have already done that."
+        : "That action is not available right now."
+      : `There is no action "${ref}". Type actions to see what you can do.`;
+  }
+
+  /** An action's time has passed: record it and apply its result. */
+  private complete(action: Action): string {
     this.done.set(action.id, this.time);
     const text = this.pick(action.result);
     this.pending.push({ time: this.time, kind: "action", title: action.label, text, ref: action.group });
     this.apply(action.effects, action.label);
     this.settle();
     this.checkLimit();
-    this.flush();
-    return { ok: true, action, text, events: this.log.slice(logStart) };
+    return text;
+  }
+
+  /**
+   * Real time: start an action. The clock keeps running; the action's result
+   * arrives when its time has passed (see tick). One action at a time.
+   */
+  begin(ref: string, meta?: DecideMeta): ActResult {
+    return this.run(
+      { kind: "begin", id: ref, meta },
+      () => {
+        if (this.ended) return { ok: false, error: "The exercise has ended.", events: [] };
+        if (this.busy) return { ok: false, error: `Your team is still working on: ${this.busy.action.label}`, events: [] };
+        const action = this.findAction(ref);
+        if (!action) return { ok: false, error: this.unavailable(ref), events: [] };
+        this.busy = { action, start: this.time, end: this.time + action.takes };
+        if (meta) this.recordDecision(this.time, action, meta);
+        return { ok: true, action, events: [] };
+      },
+      (r) => r.ok,
+    );
+  }
+
+  /** Real time: let the clock run on by some minutes, finishing the current action when its time comes. */
+  tick(minutes = 1): LogEntry[] {
+    return this.run({ kind: "tick", minutes }, () => {
+      if (this.ended) return [];
+      const logStart = this.log.length;
+      for (let i = 0; i < minutes && !this.ended; i++) this.step();
+      this.flush();
+      return this.log.slice(logStart);
+    });
+  }
+
+  /** One minute on, and the current action finished if its time has come. */
+  private step(): void {
+    this.advance(1);
+    if (this.ended) {
+      this.busy = undefined;
+      return;
+    }
+    if (this.busy && this.time >= this.busy.end) {
+      const a = this.busy.action;
+      this.busy = undefined;
+      this.complete(a);
+    }
+  }
+
+  /** Run a public command and write it to the journal (nested calls are not written twice). */
+  private run<T>(cmd: Command, fn: () => T, keep: (r: T) => boolean = () => true): T {
+    const top = this.depth === 0;
+    this.depth++;
+    try {
+      const r = fn();
+      if (top && keep(r)) {
+        const last = this.journal[this.journal.length - 1];
+        if (cmd.kind === "tick" && last?.kind === "tick") last.minutes += cmd.minutes;
+        else this.journal.push(cmd);
+      }
+      return r;
+    } finally {
+      this.depth--;
+    }
+  }
+
+  /** Play a journal again on a fresh copy of the scenario. */
+  static replay(scenario: Scenario, journal: Command[], setup: { team?: Member[]; mode?: PlayMode } = {}): Sim {
+    const sim = new Sim(scenario);
+    if (setup.team) sim.team = setup.team.map((m) => ({ ...m }));
+    if (setup.mode) sim.mode = { ...setup.mode };
+    for (const c of journal) {
+      if (c.kind === "act") sim.act(c.id);
+      else if (c.kind === "decide") sim.decide(c.id, c.meta);
+      else if (c.kind === "wait") sim.wait(c.minutes);
+      else if (c.kind === "push") sim.push(c.id);
+      else if (c.kind === "custom") sim.pushCustom(c.from, c.subject, c.body, c.via);
+      else if (c.kind === "begin") sim.begin(c.id, c.meta);
+      else if (c.kind === "tick") sim.tick(c.minutes);
+      else sim.finish(c.text);
+    }
+    return sim;
+  }
+
+  /** Coached play: the same run without its last command. Notes are kept. */
+  undo(): Sim | undefined {
+    if (!this.journal.length) return undefined;
+    const back = Sim.replay(this.scenario, this.journal.slice(0, -1), { team: this.team, mode: { ...this.mode, undos: this.mode.undos + 1 } });
+    back.notes = { ...this.notes };
+    return back;
   }
 
   /**
    * Take an action as a team decision, recording who decided, why, and the vote if there was one.
    * The decision is logged at the time it was made, before the action's own time passes.
    */
-  decide(ref: string, meta: { by?: string; rationale?: string; vote?: VoteOption[] } = {}): ActResult {
-    const at = this.time;
-    const r = this.act(ref);
-    if (r.action) {
-      this.decisions.push({
-        time: at,
-        action: r.action.id,
-        label: r.action.label,
-        by: meta.by?.trim() || undefined,
-        rationale: meta.rationale?.trim() || undefined,
-        vote: meta.vote?.length ? meta.vote : undefined,
-      });
-    }
-    return r;
+  decide(ref: string, meta: DecideMeta = {}): ActResult {
+    return this.run(
+      { kind: "decide", id: ref, meta },
+      () => {
+        const at = this.time;
+        const r = this.actNow(ref);
+        if (r.action) this.recordDecision(at, r.action, meta);
+        return r;
+      },
+      (r) => !!r.action,
+    );
+  }
+
+  private recordDecision(time: number, action: Action, meta: DecideMeta): void {
+    this.decisions.push({
+      time,
+      action: action.id,
+      label: action.label,
+      by: meta.by?.trim() || undefined,
+      rationale: meta.rationale?.trim() || undefined,
+      vote: meta.vote?.length ? meta.vote : undefined,
+    });
   }
 
   /** Optional injects the facilitator can push now: the scenario's own, then the generic ones. */
@@ -182,13 +315,22 @@ export class Sim {
 
   /** Facilitator: deliver an optional inject now. */
   push(id: string): LogEntry[] {
-    const inj = this.pushable().find((i) => i.id === id);
-    if (!inj) return [];
-    return this.pushInject(inj, false);
+    return this.run(
+      { kind: "push", id },
+      () => {
+        const inj = this.pushable().find((i) => i.id === id);
+        return inj ? this.pushInject(inj, false) : [];
+      },
+      (r) => r.length > 0,
+    );
   }
 
   /** Facilitator: send a message written on the spot. It has no effect on the score. */
   pushCustom(from: string, subject: string, body: string, via: Inject["via"] = "chat"): LogEntry[] {
+    return this.run({ kind: "custom", from, subject, body, via }, () => this.customNow(from, subject, body, via), (r) => r.length > 0);
+  }
+
+  private customNow(from: string, subject: string, body: string, via: Inject["via"]): LogEntry[] {
     if (this.ended || !subject.trim()) return [];
     this.customCount += 1;
     const inj: Inject = {
@@ -214,24 +356,30 @@ export class Sim {
 
   /** Let time pass. With no argument, wait until something new arrives (at most 60 minutes). */
   wait(minutes?: number): LogEntry[] {
-    if (this.ended) return [];
-    const logStart = this.log.length;
-    if (minutes === undefined) {
-      const before = this.inbox.length;
-      const until = Math.min(this.time + 60, this.scenario.limit);
-      while (!this.ended && this.time < until && this.inbox.length === before) this.advance(1);
-    } else {
-      this.advance(Math.max(1, Math.round(minutes)));
-    }
-    this.flush();
-    return this.log.slice(logStart);
+    return this.run({ kind: "wait", minutes }, () => {
+      if (this.ended) return [];
+      const logStart = this.log.length;
+      if (minutes === undefined) {
+        const before = this.inbox.length;
+        const until = Math.min(this.time + 60, this.scenario.limit);
+        while (!this.ended && this.time < until && this.inbox.length === before) this.step();
+      } else {
+        const n = Math.max(1, Math.round(minutes));
+        for (let i = 0; i < n && !this.ended; i++) this.step();
+      }
+      this.flush();
+      return this.log.slice(logStart);
+    });
   }
 
   /** End the exercise now. */
   finish(text = "You ended the exercise."): void {
-    if (this.ended) return;
-    this.end("close", text);
-    this.flush();
+    this.run({ kind: "finish", text }, () => {
+      if (this.ended) return;
+      this.busy = undefined;
+      this.end("close", text);
+      this.flush();
+    });
   }
 
   markRead(index: number): void {

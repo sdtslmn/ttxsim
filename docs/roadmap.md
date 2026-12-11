@@ -14,17 +14,18 @@ welcome.
   injects, presenter view.
 - Variants and chance injects with run numbers.
 - Optional AI feedback on notes and decisions, with your own API key.
+- A bolder look with light and dark themes.
+- Coached, hard and real time modes, and a daily challenge.
 
 ## Next
 
 - **Role cards.** Each seat sees its own messages on its own device, for
   exercises with several players in different rooms.
-- **A live clock.** Let the facilitator run the exercise in real time, with
-  injects arriving on a timer.
 - **More scenarios.** Candidates: a compromised software update to an OT
   vendor tool, ransomware in a hospital, a building management system attack
   in a data center, a DDoS during a sales peak.
 - **More variation** in the older scenarios.
+- **Real time in the terminal.** Real time play is in the browser only for now.
 
 ## Later
 

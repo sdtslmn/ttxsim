@@ -37,6 +37,21 @@ import {
   overlayPath,
   type LogEntry,
   type Scenario,
+  DEFAULT_MODE,
+  DIFFICULTY_INFO,
+  COACH_LABEL,
+  coachAfter,
+  coachAfterTime,
+  nextHint,
+  objectiveState,
+  modeLabel,
+  dailyChallenge,
+  dailyResult,
+  dailyShareText,
+  dailyStreak,
+  type CoachNote,
+  type DailyResult,
+  type Difficulty,
 } from "../core/index.js";
 import { bar, c, md, rule } from "./term.js";
 import { validate } from "./validate.js";
@@ -64,6 +79,29 @@ function saveProgress(id: string, score: number): void {
     writeFileSync(progressFile, JSON.stringify(p, null, 2));
   } catch {
     // Progress is a convenience. Ignore a read-only home folder.
+  }
+}
+
+const dailyFile = join(progressFile, "..", "daily.json");
+
+function loadDaily(): Record<string, DailyResult> {
+  try {
+    return JSON.parse(readFileSync(dailyFile, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function saveDaily(day: string, r: DailyResult): boolean {
+  const all = loadDaily();
+  if (all[day]) return false;
+  all[day] = r;
+  try {
+    mkdirSync(join(dailyFile, ".."), { recursive: true });
+    writeFileSync(dailyFile, JSON.stringify(all, null, 2));
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -103,6 +141,10 @@ function listScenarios(): void {
 }
 
 let pendingTeam: Member[] = [];
+/** Set by mode=coached|hard on play, or by daily; used by the next start. */
+let nextDifficulty: Difficulty = "standard";
+let nextDaily: string | undefined;
+let hintRevealed = false;
 let lastFeedback: string | undefined;
 let promptAgain: (() => void) | undefined;
 
@@ -126,6 +168,10 @@ function start(s: Scenario): void {
   lastFeedback = undefined;
   sim = new Sim(s);
   sim.team = pendingTeam;
+  sim.mode = { ...DEFAULT_MODE, difficulty: nextDifficulty, daily: nextDaily };
+  nextDifficulty = "standard";
+  nextDaily = undefined;
+  hintRevealed = false;
   reported = false;
   say();
   say(rule(s.title));
@@ -136,8 +182,11 @@ function start(s: Scenario): void {
   say(md(s.briefing));
   say();
   say(c.bold("Objectives"));
-  for (const o of s.objectives) say(`  - ${o.text}`);
+  if (sim.mode.difficulty === "hard") say(`  Hidden in hard mode. You'll see all ${s.objectives.length} in the debrief.`);
+  else for (const o of s.objectives) say(`  - ${o.text}`);
   say();
+  if (modeLabel(sim.mode)) say(c.bold(`Mode: ${modeLabel(sim.mode)}. `) + c.dim(DIFFICULTY_INFO[sim.mode.difficulty].help));
+  if (sim.mode.difficulty === "coached") say(c.dim("Type hint for a nudge, hint show for the next model step, and undo to go back a step."));
   const setup = tailorSummary(s);
   if (setup.length) {
     say(c.dim(`Setup: ${setup.map((t) => `${t.label}: ${t.value}`).join("; ")}. Type setup to see what you can change.`));
@@ -200,8 +249,15 @@ function showPhase(id: string): void {
   say();
 }
 
+function showCoach(notes: CoachNote[]): void {
+  for (const n of notes) {
+    const tag = n.kind === "good" || n.kind === "on-track" ? c.green : n.kind === "off-path" ? c.yellow : c.red;
+    say(`  ${tag(COACH_LABEL[n.kind] + ":")} ${n.text}`);
+  }
+}
+
 function statusLine(): string {
-  if (!sim || !sim.scenario.status.length) return "";
+  if (!sim || !sim.scenario.status.length || sim.mode.difficulty === "hard") return "";
   const tone = (t: string, x: string) => (t === "ok" ? c.green(x) : t === "bad" ? c.red(x) : t === "warn" ? c.yellow(x) : c.cyan(x));
   return sim
     .statusNow()
@@ -228,11 +284,19 @@ function showActions(): void {
     say(sim.ended ? "The exercise has ended. Type report, or next." : "Nothing to do right now. Try wait.");
     return;
   }
-  for (const g of GROUPS) {
-    const items = list.map((a, i) => ({ a, i })).filter((x) => x.a.group === g);
-    if (!items.length) continue;
-    say(c.bold(GROUP_INFO[g].label));
-    for (const { a, i } of items) say(`  ${String(i + 1).padStart(2)}. ${a.label} ${c.dim(`(${duration(a.takes)})`)}`);
+  if (sim.mode.difficulty === "hard") {
+    const key = (id: string) => [...`${sim!.scenario.id}/${id}`].reduce((h, ch) => Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0, 2166136261);
+    list
+      .map((a) => ({ a, n: list.indexOf(a) + 1 }))
+      .sort((x, y) => key(x.a.id) - key(y.a.id))
+      .forEach(({ a, n }) => say(`  ${String(n).padStart(2)}. ${a.label} ${c.dim(`(${duration(a.takes)})`)}`));
+  } else {
+    for (const g of GROUPS) {
+      const items = list.map((a, i) => ({ a, i })).filter((x) => x.a.group === g);
+      if (!items.length) continue;
+      say(c.bold(GROUP_INFO[g].label));
+      for (const { a, i } of items) say(`  ${String(i + 1).padStart(2)}. ${a.label} ${c.dim(`(${duration(a.takes)})`)}`);
+    }
   }
   say();
   say(c.dim("Type do <number>. Each action takes the time shown, and the world keeps moving while you work."));
@@ -245,6 +309,12 @@ function showStatus(): void {
   }
   const s = sim.scenario;
   say(`${header()}  ${c.dim(`ends at ${clockLabel(s, s.limit)} at the latest`)}`);
+  if (sim.mode.difficulty === "hard") {
+    say("  Hard mode: measures, plant status and objectives stay hidden until the debrief.");
+    const unread = sim.unread();
+    if (unread) say(c.cyan(`\n${unread} unread message${unread === 1 ? "" : "s"}. Type read.`));
+    return;
+  }
   for (const m of s.meters) {
     say(`  ${m.label.padEnd(22)} ${bar(sim.meters[m.id], m.good)} ${String(sim.meters[m.id]).padStart(3)}  ${c.dim(m.good === "high" ? "higher is better" : "lower is better")}`);
   }
@@ -272,9 +342,11 @@ function showDebrief(): void {
   if (!sim) return;
   const s = sim.scenario;
   const d = sim.debrief();
-  saveProgress(s.id, d.score);
+  if (sim.mode.difficulty !== "coached") saveProgress(s.id, d.score);
+  const counted = sim.mode.daily ? saveDaily(sim.mode.daily, dailyResult(s.id, d)) : false;
   say();
   say(rule("Debrief"));
+  if (modeLabel(sim.mode)) say(c.dim(`Mode: ${modeLabel(sim.mode)}`));
   say(md(d.endText));
   say();
   const g = grade(d, s);
@@ -298,6 +370,17 @@ function showDebrief(): void {
     say(c.bold(`  Attack path (MITRE ATT&CK${s.attackMatrix === "ics" ? " for ICS" : ""})`));
     s.attack.forEach((a, i) => say(`  ${i + 1}. ${c.dim(a.tactic.padEnd(26))} ${a.technique} ${a.name}`));
   }
+  if (sim.mode.daily) {
+    const all = loadDaily();
+    const r = all[sim.mode.daily];
+    say();
+    if (r) {
+      const day = dailyChallenge(scenarios, sim.mode.daily);
+      say(counted ? c.bold(`  Daily challenge: counted. ${dailyStreak(all, sim.mode.daily)} day(s) in a row.`) : c.dim(`  Daily challenge: today's result was already ${r.score}%. This run doesn't change it.`));
+      say(`  ${dailyShareText({ day: sim.mode.daily, number: day.number, title: day.scenario.title }, r, "https://sdtslmn.github.io/ttxsim/")}`);
+    }
+  }
+  if (sim.mode.difficulty === "coached") say(c.dim("\n  Coached runs don't count toward your best scores."));
   say();
   say(c.dim(`Type report to save an after-action report, map to see your path, play ${[scenarios.findIndex((x) => x.id === s.id) + 1, settingArgs(s)].filter(Boolean).join(" ")} to try again, or next.`));
 }
@@ -355,6 +438,10 @@ function help(): void {
   say(`${c.bold("Before an exercise")}
   scenarios              list the scenarios
   play <n|id> [k=v ...]  start one, optionally with your own settings
+  play <n> mode=coached  hints, feedback on each choice and undo (mode=hard hides the measures)
+  daily                  today's daily challenge, the same for everyone
+  hint, hint show        coached mode: a nudge, or the next model step
+  undo                   coached mode: go back a step
   setup <n|id>           show the settings a scenario can take
   load <file.yaml>       start your own scenario file
 
@@ -402,6 +489,16 @@ function words(line: string): string[] {
 
 /** Apply key=value settings to a scenario, or print what is wrong and return undefined. */
 function tailored(s: Scenario, settings: string[]): Scenario | undefined {
+  const modeWord = settings.find((w) => /^mode=/.test(w));
+  if (modeWord) {
+    const m = modeWord.slice(5).toLowerCase();
+    if (m !== "standard" && m !== "coached" && m !== "hard") {
+      say(c.red("mode takes standard, coached or hard."));
+      return undefined;
+    }
+    nextDifficulty = m;
+  }
+  settings = settings.filter((w) => w !== modeWord);
   const seedWord = settings.find((w) => /^(seed|run)=/.test(w));
   const rest = settings.filter((w) => w !== seedWord);
   let seed: number | undefined;
@@ -558,6 +655,16 @@ function run(line: string): boolean {
         .finally(() => promptAgain?.());
       return true;
     }
+    case "daily": {
+      const d = dailyChallenge(scenarios);
+      const all = loadDaily();
+      say(c.bold(`Daily challenge #${d.number} (${d.day}): ${d.scenario.title}`));
+      say(c.dim(`The same scenario and run for everyone today (UTC). Streak: ${dailyStreak(all, d.day)} day(s).`));
+      if (all[d.day]) say(c.dim(`You already scored ${all[d.day].score}% today. This run won't count.`));
+      nextDaily = d.day;
+      start(applyTailoring(d.scenario, {}, hasVariation(d.scenario) ? d.seed : undefined));
+      return true;
+    }
     case "team": {
       if (typed.length) {
         const seats: Member[] = [];
@@ -622,9 +729,12 @@ function run(line: string): boolean {
       }
       const [ref, ...more] = typed;
       const { by, rationale } = decisionMeta(more);
+      const before = objectiveState(sim);
       const r = by || rationale || sim.team.length ? sim.decide(ref, { by, rationale }) : sim.act(ref);
       if (!r.ok && !r.events.length) say(c.red(r.error ?? "That didn't work."));
       else showEvents(r.events);
+      if (r.ok && r.action && sim.mode.difficulty === "coached") showCoach(coachAfter(sim, r.action, before));
+      hintRevealed = false;
       if (!sim.ended && r.ok) {
         if (sim.scenario.status.length) say(`  ${statusLine()}`);
         say(c.dim(`${header()}  Type actions for what's next.`));
@@ -682,10 +792,47 @@ function run(line: string): boolean {
         say("Usage: wait, wait 30m, wait 2h");
         break;
       }
+      if (m === undefined && sim.mode.difficulty === "hard") {
+        say("In hard mode you choose how long to wait: wait 15m, wait 1h.");
+        break;
+      }
       const before = sim.time;
+      const objBefore = objectiveState(sim);
       const events = sim.wait(m);
       if (!events.length) say(c.dim(`${duration(sim.time - before)} pass quietly. ${header()}`));
       else showEvents(events);
+      if (sim.mode.difficulty === "coached") showCoach(coachAfterTime(sim, objBefore));
+      hintRevealed = false;
+      break;
+    }
+    case "hint": {
+      if (sim.mode.difficulty !== "coached") {
+        say(`Hints are for coached mode. Start with ${c.cyan(`play ${scenarios.findIndex((x) => x.id === sim!.scenario.id) + 1} mode=coached`)}.`);
+        break;
+      }
+      const h = nextHint(sim);
+      say(`${c.cyan("Coach:")} ${h.nudge}`);
+      if (h.kind === "act" && typed[0] === "show") {
+        if (!hintRevealed) sim.mode.hints += 1;
+        hintRevealed = true;
+        const n = sim.availableActions().findIndex((a) => a.id === h.action!.id) + 1;
+        say(`${c.cyan("Try:")} ${n}. ${h.action!.label}`);
+      } else if (h.kind === "act") say(c.dim("Type hint show to see the action."));
+      break;
+    }
+    case "undo": {
+      if (sim.mode.difficulty !== "coached") {
+        say("Going back a step is only in coached mode.");
+        break;
+      }
+      const back = sim.undo();
+      if (!back) {
+        say("Nothing to take back yet.");
+        break;
+      }
+      sim = back;
+      hintRevealed = false;
+      say(c.dim(`Back to ${header()}. Type actions or inbox.`));
       break;
     }
     case "status":

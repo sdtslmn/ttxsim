@@ -25,6 +25,8 @@
     "yaml": "^2.9.1"
   },
   "devDependencies": {
+    "@fontsource/atkinson-hyperlegible": "^5.3.1",
+    "@fontsource/barlow-condensed": "^5.3.1",
     "@types/node": "^22.10.0",
     "typescript": "~5.9.3",
     "vite": "^8.3.8"

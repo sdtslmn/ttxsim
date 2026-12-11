@@ -11,7 +11,7 @@ leaving, a manager wants the plant restarted. When it ends you get a scored
 debrief and a Markdown after-action report, with your actions mapped to NIST
 CSF 2.0 categories as used in NIST SP 800-61r3.
 
-![TTXSim in the browser, during the OT ransomware scenario](docs/screenshot.png)
+![TTXSim in the browser, dark theme, during the OT ransomware scenario](docs/screenshot.png)
 
 ## The scenarios
 
@@ -65,6 +65,21 @@ The OT scenarios also have:
   why.
 - **You're scored on objectives.** They're listed from the start. At the end
   each one is marked hit or missed, with an explanation.
+
+## Modes
+
+Every scenario can be played in any of these. Pick them on the setup screen.
+
+| Mode | What changes |
+| --- | --- |
+| Standard | Measures, plant status and objectives on screen. Lessons in the debrief. |
+| Coached | For learning. Ask the coach for a nudge or the next model step, get feedback on each choice straight away (good call, careful, on track, at risk), and go back a step. Coached runs don't count toward your best scores. |
+| Hard | For experienced teams. No measures, no plant status and no objectives until the debrief. Actions aren't grouped, and you choose how long to wait instead of waiting for the next message. Passing on hard earns a badge on the scenario card. |
+| Real time | The clock runs on its own (an exercise hour in 1, 3 or 6 minutes). Actions run in the background while messages keep arriving, so the room has to decide while things change. It pauses at each discussion point, and the facilitator can pause any time. Works with any difficulty, solo or as a team. |
+| Daily challenge | One scenario and run a day, the same for everyone (days follow UTC). Your first finished run counts, the home page keeps your streak, and you can copy the result to share with your team. |
+
+The browser version has a light and a dark theme. It follows your system
+until you pick one with the button in the top bar.
 
 Actions are grouped the way a responder thinks about them, and each group maps
 to a NIST CSF 2.0 category in the report:
@@ -122,6 +137,9 @@ ttx> status
 | `status`, `log`, `brief` | Measures and objectives, timeline, briefing |
 | `end`, `report [file]` | Finish now, save the after-action report |
 | `map [n]` | The scenario map, with your path marked after an exercise |
+| `play <n> mode=coached` | Coached mode; `mode=hard` for hard mode |
+| `hint`, `hint show`, `undo` | Coached mode: a nudge, the next model step, go back a step |
+| `daily` | Today's daily challenge |
 | `feedback` | Optional AI feedback on your notes (needs `ANTHROPIC_API_KEY`) |
 
 For team play in the terminal:

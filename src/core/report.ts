@@ -1,5 +1,6 @@
 import { tailorSummary, variantSummary } from "./load.js";
 import { memberLabel } from "./facilitator.js";
+import { modeLabel } from "./modes.js";
 import type { Debrief, Sim } from "./engine.js";
 import { clockLabel, duration } from "./clock.js";
 import { buildFlow, overlayPath } from "./flow.js";
@@ -31,6 +32,8 @@ export function reportMarkdown(sim: Sim, when = new Date()): string {
   lines.push(`- **Result:** ${grade(d, s)}, score ${d.score}% (pass mark ${s.passMark}%)`);
   lines.push(`- **Exercise time used:** ${duration(d.time)}, ended at ${clockLabel(s, d.time)}`);
   lines.push(`- **Actions taken:** ${d.actionsTaken}`);
+  const mode = modeLabel(sim.mode);
+  if (mode) lines.push(`- **Mode:** ${mode}`);
   const setup = tailorSummary(s);
   if (setup.length) lines.push(`- **Setup:** ${setup.map((t) => `${t.label}: ${t.value}`).join("; ")}`);
   const variation = variantSummary(s);

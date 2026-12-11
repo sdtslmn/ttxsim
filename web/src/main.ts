@@ -1,3 +1,8 @@
+import "@fontsource/barlow-condensed/600.css";
+import "@fontsource/barlow-condensed/700.css";
+import "@fontsource/atkinson-hyperlegible/400.css";
+import "@fontsource/atkinson-hyperlegible/400-italic.css";
+import "@fontsource/atkinson-hyperlegible/700.css";
 import "./style.css";
 import {
   builtinScenarios,
@@ -25,6 +30,26 @@ import {
   hasVariation,
   randomSeed,
   DEFAULT_ROLES,
+  DEFAULT_MODE,
+  DIFFICULTY_INFO,
+  SPEEDS,
+  COACH_LABEL,
+  coachAfter,
+  coachAfterTime,
+  nextHint,
+  objectiveState,
+  modeLabel,
+  speedLabel,
+  dailyChallenge,
+  dailyResult,
+  dailyShareText,
+  dailyStreak,
+  utcDay,
+  type CoachNote,
+  type DailyResult,
+  type DecideMeta,
+  type Difficulty,
+  type PlayMode,
   requestFeedback,
   feedbackMarkdown,
   AI_MODEL,
@@ -46,7 +71,7 @@ type Reader =
   | { kind: "phase"; id: string }
   | { kind: "decide"; action: string }
   | { kind: "vote"; options: string[] }
-  | { kind: "update"; entries: LogEntry[]; note?: string };
+  | { kind: "update"; entries: LogEntry[]; note?: string; coach?: CoachNote[] };
 
 let scenarios: Scenario[] = [];
 let custom: Scenario | undefined;
@@ -61,6 +86,14 @@ let setupSeed = 0;
 let picking: string[] | undefined;
 let facilOpen = true;
 let presenter = false;
+/** Coached play: the next model step has been shown for the current position. */
+let hintShown = false;
+/** Real time play. */
+let timer: number | undefined;
+let paused = false;
+let pendingRender = false;
+/** Setup screen choices. */
+let setupMode: PlayMode = { ...DEFAULT_MODE };
 /** Optional AI feedback. The key lives only in memory for this page. */
 let aiKey = "";
 let aiFeedback: { sim: Sim; text: string } | undefined;
@@ -84,6 +117,69 @@ function saveProgress(id: string, score: number): void {
     }
   } catch {
     // Storage can be unavailable (private mode, embedded views). Progress is optional.
+  }
+}
+
+/** Best scores on hard, kept apart so the card can show a hard badge. */
+function hardProgress(): Record<string, number> {
+  try {
+    return JSON.parse(localStorage.getItem("ttxsim.hard") ?? "{}");
+  } catch {
+    return {};
+  }
+}
+
+function saveHard(id: string, score: number): void {
+  try {
+    const p = hardProgress();
+    if ((p[id] ?? -1) < score) {
+      p[id] = score;
+      localStorage.setItem("ttxsim.hard", JSON.stringify(p));
+    }
+  } catch {
+    // Optional.
+  }
+}
+
+function savedMode(): PlayMode {
+  try {
+    const m = JSON.parse(localStorage.getItem("ttxsim.mode") ?? "{}");
+    return {
+      ...DEFAULT_MODE,
+      difficulty: ["standard", "coached", "hard"].includes(m.difficulty) ? m.difficulty : "standard",
+      realtime: m.realtime === true,
+      speed: SPEEDS.some((x) => x.value === m.speed) ? m.speed : DEFAULT_MODE.speed,
+    };
+  } catch {
+    return { ...DEFAULT_MODE };
+  }
+}
+
+function saveMode(m: PlayMode): void {
+  try {
+    localStorage.setItem("ttxsim.mode", JSON.stringify({ difficulty: m.difficulty, realtime: m.realtime, speed: m.speed }));
+  } catch {
+    // Optional.
+  }
+}
+
+function dailyResults(): Record<string, DailyResult> {
+  try {
+    return JSON.parse(localStorage.getItem("ttxsim.daily") ?? "{}");
+  } catch {
+    return {};
+  }
+}
+
+function saveDaily(day: string, r: DailyResult): boolean {
+  try {
+    const all = dailyResults();
+    if (all[day]) return false;
+    all[day] = r;
+    localStorage.setItem("ttxsim.daily", JSON.stringify(all));
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -149,8 +245,7 @@ function indexOfId(s: Scenario): number {
 
 /** Play goes through the setup screen when a scenario has settings, or for team play. */
 function begin(s: Scenario, team = false): void {
-  if (team || (s.template ?? s).tailor.length || hasVariation(s)) openSetup(s, team);
-  else startScenario(s);
+  openSetup(s, team);
 }
 
 function setupLine(s: Scenario): string {
@@ -180,26 +275,205 @@ const channelIcon: Record<string, string> = {
 
 function setView(v: typeof view): void {
   view = v;
+  if (v !== "play") stopClock();
   if (v !== "play" && v !== "debrief") document.body.classList.remove("presenter");
   else document.body.classList.toggle("presenter", presenter);
   render();
   window.scrollTo({ top: 0 });
 }
 
-function startScenario(s: Scenario, team?: Member[]): void {
+function startScenario(s: Scenario, team?: Member[], mode: PlayMode = { ...DEFAULT_MODE }): void {
   sim = new Sim(s);
   if (team?.length) sim.team = team;
+  sim.mode = { ...mode, undos: 0, hints: 0 };
   picking = undefined;
   facilOpen = true;
+  hintShown = false;
+  paused = false;
   reader = { kind: "briefing" };
   history.replaceState(null, "", `#${s.id}`);
   setView("play");
+  if (sim.mode.realtime) startClock();
+}
+
+function startDaily(): void {
+  const d = dailyChallenge(scenarios);
+  const s = applyTailoring(d.scenario, {}, hasVariation(d.scenario) ? d.seed : undefined);
+  startScenario(s, undefined, { ...DEFAULT_MODE, daily: d.day });
+}
+
+// ---- real time clock ---------------------------------------------------------------
+
+function startClock(): void {
+  stopClock();
+  if (!sim?.mode.realtime) return;
+  timer = window.setInterval(onTick, Math.round(60000 / sim.mode.speed));
+}
+
+function stopClock(): void {
+  if (timer !== undefined) window.clearInterval(timer);
+  timer = undefined;
+}
+
+function typing(): boolean {
+  const el = document.activeElement;
+  return !!el && app.contains(el) && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName);
+}
+
+function onTick(): void {
+  if (!sim || view !== "play" || paused || sim.ended) return;
+  const before = objectiveState(sim);
+  const events = sim.tick(1);
+  if (sim.ended) {
+    stopClock();
+    finish();
+    return;
+  }
+  if (!events.length) {
+    updateLive();
+    return;
+  }
+  const coached = sim.mode.difficulty === "coached";
+  const coach: CoachNote[] = [];
+  for (const e of events) {
+    if (e.kind === "inject") toast(`New: ${e.title}`, "inject");
+    else if (e.kind === "action") {
+      toast(`Done: ${e.title}`, "done");
+      const a = sim.scenario.actions.find((x) => x.label === e.title);
+      if (coached && a) coach.push(...coachAfter(sim, a, before));
+    } else if (e.kind === "phase") {
+      paused = true;
+      toast(`Paused for discussion: ${e.title}`, "phase");
+    }
+  }
+  if (coached && !coach.length) coach.push(...coachAfterTime(sim, before));
+  if (reader.kind === "briefing" || reader.kind === "update") {
+    for (const e of events) {
+      if (e.kind !== "inject") continue;
+      const i = sim.inbox.findIndex((d) => d.inject.id === e.ref);
+      if (i >= 0) sim.markRead(i);
+    }
+    reader = { kind: "update", entries: events, coach: coach.length ? coach : undefined };
+  }
+  hintShown = false;
+  if (typing()) {
+    pendingRender = true;
+    updateLive();
+  } else render();
+}
+
+/** Clock and progress only, without touching what the player is reading or typing. */
+function updateLive(): void {
+  if (!sim) return;
+  const s = sim.scenario;
+  const clock = app.querySelector(".clock");
+  if (clock) {
+    clock.querySelector("strong")!.textContent = clockLabel(s, sim.time);
+    clock.querySelector("span")!.textContent = elapsedLabel(sim.time);
+  }
+  const busy = sim.busy;
+  const fill = app.querySelector<HTMLElement>(".busy-fill");
+  const left = app.querySelector<HTMLElement>(".busy-left");
+  if (busy && fill && left) {
+    fill.style.width = `${Math.round(((sim.time - busy.start) / Math.max(1, busy.end - busy.start)) * 100)}%`;
+    left.textContent = `${duration(busy.end - sim.time)} left`;
+  }
+}
+
+document.addEventListener("focusout", () => {
+  setTimeout(() => {
+    if (pendingRender && !typing() && view === "play") {
+      pendingRender = false;
+      render();
+    }
+  }, 0);
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && sim?.mode.realtime && view === "play" && !paused && !sim.ended) {
+    paused = true;
+    render();
+    toast("Paused while this tab was in the background.", "phase");
+  }
+});
+
+// ---- toasts ---------------------------------------------------------------------------
+
+const toastBox = document.createElement("div");
+toastBox.className = "toasts";
+toastBox.setAttribute("aria-live", "polite");
+document.body.appendChild(toastBox);
+
+function toast(text: string, kind: "inject" | "done" | "phase" | "info" = "info"): void {
+  const t = document.createElement("button");
+  t.className = `toast k-${kind}`;
+  t.type = "button";
+  t.textContent = text;
+  t.title = "Dismiss";
+  t.addEventListener("click", () => t.remove());
+  toastBox.appendChild(t);
+  while (toastBox.children.length > 4) toastBox.firstElementChild?.remove();
+  setTimeout(() => t.remove(), 7000);
+}
+
+/** Take an action the way the current mode wants it: at once, or started on the running clock. */
+function takeAction(id: string, meta?: DecideMeta): void {
+  const s = sim!;
+  hintShown = false;
+  if (s.mode.realtime) {
+    const r = s.begin(id, meta);
+    reader = r.ok
+      ? { kind: "update", entries: [], note: `Started: ${r.action!.label}. It takes ${duration(r.action!.takes)}, and the clock keeps running.` }
+      : { kind: "update", entries: [], note: r.error };
+    render();
+    return;
+  }
+  const before = objectiveState(s);
+  const r = meta ? s.decide(id, meta) : s.act(id);
+  const coach = s.mode.difficulty === "coached" && r.action && r.ok ? coachAfter(s, r.action, before) : undefined;
+  after(r.events, r.ok ? undefined : r.error, coach);
 }
 
 // ---- home -----------------------------------------------------------------------
 
+function dailyHtml(): string {
+  const d = dailyChallenge(scenarios);
+  const results = dailyResults();
+  const today = results[d.day];
+  const streak = dailyStreak(results, d.day);
+  return `<section class="daily">
+    <div class="daily-main">
+      <p class="daily-num">Daily challenge #${d.number}</p>
+      <h2>${esc(d.scenario.title)}</h2>
+      <p>${esc(d.scenario.summary)}</p>
+      <p class="muted small">The same scenario and run for everyone today (UTC). Your first finished run is the one that counts.</p>
+    </div>
+    <div class="daily-side">
+      <div class="streak"><strong>${streak}</strong><span>${streak === 1 ? "day" : "days"} in a row</span></div>
+      ${
+        today
+          ? `<p class="daily-done">Today: <strong>${today.score}%</strong>, ${today.hit} of ${today.of} objectives</p>
+             <button class="btn small" data-daily-share>Copy result</button>
+             <button class="btn small ghost" data-daily>Play again (won't count)</button>`
+          : `<button class="btn primary" data-daily>Play today's challenge</button>`
+      }
+    </div>
+  </section>`;
+}
+
+function shareDaily(button: HTMLButtonElement, r: DailyResult, day: string): void {
+  const d = dailyChallenge(scenarios, day);
+  const text = dailyShareText({ day, number: d.number, title: d.scenario.title }, r, location.origin + location.pathname);
+  const done = () => {
+    button.textContent = "Copied";
+    setTimeout(() => button.isConnected && (button.textContent = "Copy result"), 2000);
+  };
+  navigator.clipboard?.writeText(text).then(done, () => toast(text, "info"));
+}
+
 function renderHome(): string {
   const p = progress();
+  const hard = hardProgress();
   const groups = LEVELS.filter((l) => scenarios.some((s) => s.level === l));
   const cards = groups
     .map((level) => {
@@ -210,8 +484,8 @@ function renderHome(): string {
           const badge =
             best === undefined
               ? ""
-              : `<span class="badge ${best >= s.passMark ? "ok" : "warn"}">${best >= s.passMark ? "Passed" : "Best"} ${best}%</span>`;
-          return `<div class="card">
+              : `<span class="badges">${(hard[s.id] ?? -1) >= s.passMark ? `<span class="badge hard">Hard</span>` : ""}<span class="badge ${best >= s.passMark ? "ok" : "warn"}">${best >= s.passMark ? "Passed" : "Best"} ${best}%</span></span>`;
+          return `<div class="card lv-${esc(s.level)}">
             <button class="card-main" data-start="${esc(s.id)}">
               <span class="card-top"><span class="sector">${esc(s.sector)}</span>${badge}</span>
               <span class="card-title">${esc(s.title)}</span>
@@ -236,14 +510,32 @@ function renderHome(): string {
   </header>
   <main class="home">
     <section class="hero">
-      <h1>Incident response tabletop exercises you can run on your own</h1>
-      <p>Each scenario drops you into an incident at a fictional organization. Messages arrive on a clock, every action takes time, and the situation changes while you work. At the end you get a debrief and an after-action report mapped to NIST CSF 2.0.</p>
-      <ul class="how">
-        <li><strong>Read</strong> emails, alerts and calls as they arrive.</li>
-        <li><strong>Decide</strong> what to do. Investigating, containing and communicating all take time.</li>
-        <li><strong>See the consequences</strong>, then get a scored debrief and a report for your team.</li>
-        <li><strong>Running a session?</strong> Pick <em>Run with a team</em> for seats, votes and injects you push, and <em>Map and MSEL</em> for the facilitator script.</li>
-      </ul>
+      <div class="hero-top">
+        <div>
+          <h1>Incident response tabletop exercises, on the clock</h1>
+          <p>Each scenario drops you into an incident at a fictional organization, from a phished password to ransomware on a plant's HMIs. Messages arrive on a clock, every action takes time, and the situation keeps changing while you work.</p>
+        </div>
+        <div class="hero-board" aria-hidden="true">
+          <div class="hb-clock"><strong>Sat 06:10</strong><span>T+0:00</span></div>
+          <div class="hb-tiles">
+            <span class="status-chip t-bad"><span class="status-label">IT to OT link</span>Open</span>
+            <span class="status-chip t-warn"><span class="status-label">Safety systems</span>Not checked</span>
+          </div>
+          <div class="hb-call">
+            <span class="tag ch-call">Phone call</span>
+            <strong>Ransom screens on Line 2</strong>
+            <span>"Both HMIs on Line 2 just went to a red screen asking for money. The line is still running. What do we do?"</span>
+          </div>
+        </div>
+      </div>
+      <ol class="how">
+        <li><strong>Read what comes in</strong>Emails, alerts and phone calls, as they arrive.</li>
+        <li><strong>Decide what to do</strong>Investigating, containing and talking to people all take time.</li>
+        <li><strong>Live with it</strong>The attacker keeps moving while you work, and so does the plant.</li>
+        <li><strong>Debrief</strong>A score, what went wrong and an after-action report mapped to NIST CSF 2.0.</li>
+      </ol>
+      ${scenarios.length ? dailyHtml() : ""}
+      <p class="session-note">Running a session for a team? Pick <strong>Run with a team</strong> on any scenario for seats, votes and injects you push, and <strong>Map and MSEL</strong> for the facilitator script.</p>
     </section>
     ${cards}
     <section class="level own">
@@ -257,6 +549,12 @@ function renderHome(): string {
 }
 
 function bindHome(): void {
+  app.querySelector("[data-daily]")?.addEventListener("click", startDaily);
+  app.querySelector<HTMLButtonElement>("[data-daily-share]")?.addEventListener("click", (e) => {
+    const day = utcDay();
+    const r = dailyResults()[day];
+    if (r) shareDaily(e.currentTarget as HTMLButtonElement, r, day);
+  });
   app.querySelectorAll<HTMLButtonElement>("[data-start]").forEach((b) =>
     b.addEventListener("click", () => {
       const s = scenarios.find((x) => x.id === b.dataset.start);
@@ -391,7 +689,12 @@ function renderReader(): string {
       <p class="role">${esc(s.role)}</p>
       <div class="text">${md(s.briefing)}</div>
       <h4>Objectives</h4>
-      <ul class="objectives">${s.objectives.map((o) => `<li>${esc(o.text)}</li>`).join("")}</ul>
+      ${
+        sim!.mode.difficulty === "hard"
+          ? `<p>Objectives are hidden in hard mode. You'll see all ${s.objectives.length} in the debrief.</p>`
+          : `<ul class="objectives">${s.objectives.map((o) => `<li>${esc(o.text)}</li>`).join("")}</ul>`
+      }
+      ${modeLabel(sim!.mode) ? `<p class="mode-line">${esc(modeLabel(sim!.mode))}</p>` : ""}
       <p class="muted">The exercise starts at ${esc(clockLabel(s, 0))} and runs for up to ${esc(duration(s.limit))}. Pick an action on the right, or wait to see what happens.</p>
     </article>`;
   }
@@ -404,6 +707,11 @@ function renderReader(): string {
   if (reader.kind === "vote") return voteHtml(reader.options);
   const parts: string[] = [];
   if (reader.note) parts.push(`<p class="muted note">${esc(reader.note)}</p>`);
+  if (reader.coach?.length) {
+    parts.push(
+      `<div class="coach-notes">${reader.coach.map((n) => `<p class="cn cn-${n.kind}"><strong>${esc(COACH_LABEL[n.kind])}</strong> ${esc(n.text)}</p>`).join("")}</div>`,
+    );
+  }
   for (const e of reader.entries) {
     if (e.kind === "action") {
       parts.push(`<article class="message done">
@@ -431,23 +739,60 @@ function teamBar(): string {
     <button class="btn small ghost" data-vote-cancel>Cancel</button></div>`;
 }
 
+/** A stable shuffle for hard mode, so the order gives nothing away but doesn't jump around. */
+function hardOrder(id: string): number {
+  let h = 2166136261;
+  for (const ch of `${sim!.scenario.id}/${id}`) h = Math.imul(h ^ ch.charCodeAt(0), 16777619);
+  return h >>> 0;
+}
+
+function coachHtml(): string {
+  const m = sim!.mode;
+  if (m.difficulty !== "coached") return "";
+  const h = nextHint(sim!);
+  const canUndo = !m.realtime && sim!.journal.length > 0;
+  return `<div class="coach">
+    <h4>Coach</h4>
+    <p>${esc(h.nudge)}</p>
+    ${h.kind === "act" ? (hintShown ? `<p class="coach-pick">Try: <strong>${esc(h.action!.label)}</strong></p>` : `<button class="btn small" data-hint>Show me</button>`) : ""}
+    ${m.realtime ? "" : `<button class="btn small ghost" data-undo ${canUndo ? "" : "disabled"}>Go back a step</button>`}
+  </div>`;
+}
+
+function busyHtml(): string {
+  const b = sim!.busy;
+  if (!b) return "";
+  const pct = Math.round(((sim!.time - b.start) / Math.max(1, b.end - b.start)) * 100);
+  return `<div class="busy"><span class="muted">Working on</span><strong>${esc(b.action.label)}</strong>
+    <div class="busy-track"><div class="busy-fill" style="width:${pct}%"></div></div>
+    <span class="busy-left">${esc(duration(b.end - sim!.time))} left</span></div>`;
+}
+
 function renderActions(): string {
   const list = sim!.availableActions();
-  const groups = GROUPS.map((g) => {
-    const items = list.filter((a) => a.group === g);
-    if (!items.length) return "";
-    return `<div class="group"><h4 title="${esc(GROUP_INFO[g].csf)}">${esc(GROUP_INFO[g].label)}</h4>${items
-      .map(
-        (a) => `<button class="action g-${g}${picking?.includes(a.id) ? " picked" : ""}" data-act="${esc(a.id)}"><span>${esc(a.label)}</span><span class="dur">${esc(duration(a.takes))}</span></button>`,
-      )
-      .join("")}</div>`;
-  }).join("");
+  const m = sim!.mode;
+  const hard = m.difficulty === "hard";
+  const suggested = m.difficulty === "coached" && hintShown ? nextHint(sim!).action?.id : undefined;
+  const locked = !!sim!.busy;
+  const button = (a: (typeof list)[number]) =>
+    `<button class="action ${hard ? "plain" : `g-${a.group}`}${picking?.includes(a.id) ? " picked" : ""}${suggested === a.id ? " suggested" : ""}" data-act="${esc(a.id)}" ${locked && !picking ? "disabled" : ""}><span>${esc(a.label)}</span><span class="dur">${esc(duration(a.takes))}</span></button>`;
+  const groups = hard
+    ? `<div class="group">${list
+        .slice()
+        .sort((a, b) => hardOrder(a.id) - hardOrder(b.id))
+        .map(button)
+        .join("")}</div>`
+    : GROUPS.map((g) => {
+        const items = list.filter((a) => a.group === g);
+        if (!items.length) return "";
+        return `<div class="group"><h4 title="${esc(GROUP_INFO[g].csf)}">${esc(GROUP_INFO[g].label)}</h4>${items.map(button).join("")}</div>`;
+      }).join("");
   const long = sim!.scenario.limit > 1440;
-  return `${teamBar()}${groups}
+  return `${coachHtml()}${busyHtml()}${teamBar()}${groups}
     <div class="group waits">
-      <h4>Let time pass</h4>
+      <h4>${m.realtime ? "Skip ahead" : "Let time pass"}</h4>
       <div class="wait-row">
-        <button class="btn small" data-wait="next">Wait for news</button>
+        ${hard ? "" : `<button class="btn small" data-wait="next">${m.realtime ? "To the next message" : "Wait for news"}</button>`}
         <button class="btn small" data-wait="15">15 min</button>
         <button class="btn small" data-wait="60">1 h</button>
         ${long ? `<button class="btn small" data-wait="240">4 h</button><button class="btn small" data-wait="720">12 h</button>` : ""}
@@ -464,10 +809,18 @@ function renderPlay(): string {
     <button class="brand link" data-home title="All scenarios"><span class="logo">T</span> TTXSim</button>
     <div class="scenario-name">${esc(s.title)}${sim!.team.length ? ` <span class="chip">Team</span>` : ""}</div>
     <button class="btn small ghost" data-presenter title="Bigger text for a projector">${presenter ? "Exit presenter view" : "Presenter view"}</button>
-    <div class="clock" aria-live="polite"><strong>${esc(clockLabel(s, sim!.time))}</strong><span>${esc(elapsedLabel(sim!.time))}</span></div>
+    <div class="clock${sim!.mode.realtime ? " live" : ""}${paused ? " paused" : ""}"><strong>${esc(clockLabel(s, sim!.time))}</strong><span>${esc(elapsedLabel(sim!.time))}</span></div>
+    ${
+      sim!.mode.realtime
+        ? `<button class="btn small rt-toggle" data-pause title="${esc(speedLabel(sim!.mode.speed))}">${paused ? "Resume" : "Pause"}</button>`
+        : ""
+    }
   </header>
-  <div class="meters">${renderMeters()}</div>
-  ${renderStatus()}
+  ${
+    sim!.mode.difficulty === "hard"
+      ? `<div class="hard-strip"><strong>Hard mode.</strong> Measures, plant status and objectives stay hidden until the debrief. Read the messages.</div>`
+      : `<div class="meters">${renderMeters()}</div>${renderStatus()}`
+  }
   <main class="board">
     <aside class="pane inbox"><h2>Inbox ${unread ? `<span class="count">${unread}</span>` : ""}</h2><div class="mails">${renderInbox()}</div></aside>
     <section class="pane reader" aria-live="polite">${renderReader()}</section>
@@ -590,8 +943,7 @@ function bindTeam(): void {
     const id = (e.currentTarget as HTMLButtonElement).dataset.decide!;
     const by = app.querySelector<HTMLSelectElement>("#dec-by")?.value;
     const rationale = app.querySelector<HTMLTextAreaElement>("#dec-why")?.value;
-    const r = sim!.decide(id, { by, rationale });
-    after(r.events, r.ok ? undefined : r.error);
+    takeAction(id, { by, rationale });
   });
   app.querySelector<HTMLButtonElement>("[data-decide-vote]")?.addEventListener("click", (e) => {
     picking = [(e.currentTarget as HTMLButtonElement).dataset.decideVote!];
@@ -619,8 +971,7 @@ function bindTeam(): void {
     const c = counts();
     const vote = c.map((x) => ({ action: x.id, label: sim!.scenario.actions.find((a) => a.id === x.id)?.label ?? x.id, votes: x.n }));
     const rationale = app.querySelector<HTMLTextAreaElement>("#dec-why")?.value;
-    const r = sim!.decide(choice!.value, { by: "Team vote", rationale, vote });
-    after(r.events, r.ok ? undefined : r.error);
+    takeAction(choice!.value, { by: "Team vote", rationale, vote });
   });
   app.querySelectorAll<HTMLButtonElement>("[data-push]").forEach((b) =>
     b.addEventListener("click", () => {
@@ -639,7 +990,7 @@ function bindTeam(): void {
   });
 }
 
-function after(entries: LogEntry[], note?: string): void {
+function after(entries: LogEntry[], note?: string, coach?: CoachNote[]): void {
   if (sim!.ended) {
     finish();
     return;
@@ -650,7 +1001,8 @@ function after(entries: LogEntry[], note?: string): void {
     const i = sim!.inbox.findIndex((d) => d.inject.id === e.ref);
     if (i >= 0) sim!.markRead(i);
   }
-  reader = { kind: "update", entries, note };
+  reader = { kind: "update", entries, note, coach: coach?.length ? coach : undefined };
+  hintShown = false;
   render();
   app.querySelector(".reader")?.scrollTo({ top: 0 });
   if (window.innerWidth < 900) app.querySelector(".reader")?.scrollIntoView({ behavior: "smooth" });
@@ -701,19 +1053,39 @@ function bindPlay(): void {
         if (window.innerWidth < 900) app.querySelector(".reader")?.scrollIntoView({ behavior: "smooth" });
         return;
       }
-      const r = sim!.act(id);
-      after(r.events, r.ok ? undefined : r.error);
+      takeAction(id);
     }),
   );
   bindTeam();
   app.querySelectorAll<HTMLButtonElement>("[data-wait]").forEach((b) =>
     b.addEventListener("click", () => {
       const before = sim!.time;
+      const objBefore = objectiveState(sim!);
       const w = b.dataset.wait!;
       const events = sim!.wait(w === "next" ? undefined : Number(w));
-      after(events, events.length ? undefined : `${duration(sim!.time - before)} pass. Nothing new happens.`);
+      const coach = sim!.mode.difficulty === "coached" ? coachAfterTime(sim!, objBefore) : undefined;
+      for (const e of events) if (e.kind === "phase" && sim!.mode.realtime) paused = true;
+      after(events, events.length ? undefined : `${duration(sim!.time - before)} pass. Nothing new happens.`, coach);
     }),
   );
+  app.querySelector("[data-hint]")?.addEventListener("click", () => {
+    hintShown = true;
+    sim!.mode.hints += 1;
+    render();
+  });
+  app.querySelector("[data-undo]")?.addEventListener("click", () => {
+    const back = sim!.undo();
+    if (!back) return;
+    sim = back;
+    hintShown = false;
+    picking = undefined;
+    reader = { kind: "update", entries: [], note: `Back to ${clockLabel(sim.scenario, sim.time)}. Your notes are kept.` };
+    render();
+  });
+  app.querySelector("[data-pause]")?.addEventListener("click", () => {
+    paused = !paused;
+    render();
+  });
   const end = app.querySelector<HTMLButtonElement>("[data-end]");
   end?.addEventListener("click", () =>
     twoStep(end, "Click again to end and see your debrief", () => {
@@ -747,6 +1119,7 @@ function openSetup(s: Scenario, team = false): void {
   setupScenario = s;
   setupTeam = team;
   setupSeed = s.seed ?? urlRun() ?? randomSeed();
+  setupMode = savedMode();
   history.replaceState(null, "", `#setup/${s.id}`);
   setView("setup");
 }
@@ -775,8 +1148,30 @@ function renderSetup(): string {
       <form id="setup-form">
         <fieldset class="mode">
           <legend>How are you playing?</legend>
-          <label class="field toggle"><input type="radio" name="mode" value="solo" ${setupTeam ? "" : "checked"} /><span><strong>On my own</strong><small>You make every decision.</small></span></label>
-          <label class="field toggle"><input type="radio" name="mode" value="team" ${setupTeam ? "checked" : ""} /><span><strong>As a team, with a facilitator</strong><small>Each decision records who made the call and why. Put options to a vote, and push extra injects when the room needs pressure. Works on a projector.</small></span></label>
+          <div class="choice-row two">
+            <label class="choice"><input type="radio" name="mode" value="solo" ${setupTeam ? "" : "checked"} /><span><strong>On my own</strong><small>You make every decision.</small></span></label>
+            <label class="choice"><input type="radio" name="mode" value="team" ${setupTeam ? "checked" : ""} /><span><strong>As a team, with a facilitator</strong><small>Each decision records who made the call and why. Votes, and extra injects you push when the room needs pressure.</small></span></label>
+          </div>
+        </fieldset>
+        <fieldset class="mode">
+          <legend>Difficulty</legend>
+          <div class="choice-row">
+            ${(["standard", "coached", "hard"] as Difficulty[])
+              .map(
+                (d) => `<label class="choice"><input type="radio" name="difficulty" value="${d}" ${setupMode.difficulty === d ? "checked" : ""} /><span><strong>${DIFFICULTY_INFO[d].label}</strong><small>${esc(DIFFICULTY_INFO[d].help)}</small></span></label>`,
+              )
+              .join("")}
+          </div>
+        </fieldset>
+        <fieldset class="mode">
+          <legend>Clock</legend>
+          <div class="choice-row two">
+            <label class="choice"><input type="radio" name="clock" value="turns" ${setupMode.realtime ? "" : "checked"} /><span><strong>Turn by turn</strong><small>The clock moves only when you act or wait. Take as long as you like to think.</small></span></label>
+            <label class="choice"><input type="radio" name="clock" value="live" ${setupMode.realtime ? "checked" : ""} /><span><strong>Real time</strong><small>The clock runs on its own and messages arrive while you talk. It pauses at each discussion point.</small></span></label>
+          </div>
+          <label class="speed" ${setupMode.realtime ? "" : "hidden"}>Speed
+            <select name="speed">${SPEEDS.map((x) => `<option value="${x.value}" ${setupMode.speed === x.value ? "selected" : ""}>${esc(x.label)}</option>`).join("")}</select>
+          </label>
         </fieldset>
         <div class="roster" ${setupTeam ? "" : "hidden"}>
           <h3>Seats at the table</h3>
@@ -821,6 +1216,16 @@ function readTeam(): Member[] | undefined {
   return used.length ? used : [{ role: "lead", name: "" }];
 }
 
+function readMode(): PlayMode {
+  const form = app.querySelector<HTMLFormElement>("#setup-form")!;
+  const difficulty = ((form.elements.namedItem("difficulty") as RadioNodeList | null)?.value || "standard") as Difficulty;
+  const realtime = (form.elements.namedItem("clock") as RadioNodeList | null)?.value === "live";
+  const speed = Number((form.elements.namedItem("speed") as HTMLSelectElement | null)?.value) || DEFAULT_MODE.speed;
+  setupMode = { ...DEFAULT_MODE, difficulty, realtime, speed };
+  saveMode(setupMode);
+  return setupMode;
+}
+
 function readSetup(): Scenario {
   const s = setupScenario!;
   const form = app.querySelector<HTMLFormElement>("#setup-form")!;
@@ -846,8 +1251,15 @@ function bindSetup(): void {
   app.querySelector<HTMLFormElement>("#setup-form")?.addEventListener("submit", (e) => {
     e.preventDefault();
     const team = readTeam();
-    startScenario(readSetup(), team);
+    const mode = readMode();
+    startScenario(readSetup(), team, mode);
   });
+  app.querySelectorAll<HTMLInputElement>('input[name="clock"]').forEach((r) =>
+    r.addEventListener("change", () => {
+      const speed = app.querySelector<HTMLElement>(".speed");
+      if (speed) speed.hidden = !(r.value === "live" && r.checked);
+    }),
+  );
   app.querySelectorAll<HTMLInputElement>('input[name="mode"]').forEach((r) =>
     r.addEventListener("change", () => {
       setupTeam = r.value === "team" && r.checked;
@@ -928,9 +1340,15 @@ function bindMap(): void {
 
 // ---- debrief --------------------------------------------------------------------
 
+let dailyJustSaved = false;
+
 function finish(): void {
+  stopClock();
   const d = sim!.debrief();
-  saveProgress(sim!.scenario.id, d.score);
+  const m = sim!.mode;
+  if (m.difficulty !== "coached") saveProgress(sim!.scenario.id, d.score);
+  if (m.difficulty === "hard") saveHard(sim!.scenario.id, d.score);
+  dailyJustSaved = m.daily ? saveDaily(m.daily, dailyResult(sim!.scenario.id, d)) : false;
   setView("debrief");
 }
 
@@ -976,6 +1394,8 @@ function renderDebrief(): string {
         <h1>${esc(g)}</h1>
         <p>${esc(d.endText)}</p>
         ${setupLine(s) ? `<p class="muted">${esc(setupLine(s))}</p>` : ""}
+        ${modeLabel(sim!.mode) ? `<p class="mode-line">${esc(modeLabel(sim!.mode))}</p>` : ""}
+        ${sim!.mode.difficulty === "coached" ? `<p class="muted">Coached runs don't count toward your best scores. Try it on standard or hard next.</p>` : ""}
         <p class="muted">Pass mark ${s.passMark}%. You used ${esc(duration(d.time))} of exercise time, ending at ${esc(clockLabel(s, d.time))}, and took ${d.actionsTaken} actions.</p>
       </div>
     </section>
@@ -987,6 +1407,7 @@ function renderDebrief(): string {
       <button class="btn ghost" data-map>Scenario map and MSEL</button>
       <button class="btn ghost" data-home>All scenarios</button>
     </div>
+    ${dailyDebriefHtml()}
     <section class="block"><h3>Objectives</h3><ul class="objective-results">${objectives}</ul></section>
     ${lessons}
     <section class="block"><h3>Where things ended</h3><table class="table"><thead><tr><th>Measure</th><th>Start</th><th>End</th><th></th></tr></thead><tbody>${meters}</tbody></table></section>
@@ -1002,6 +1423,25 @@ function renderDebrief(): string {
       <li>Does our real incident response plan cover this situation? Who owns each gap?</li>
     </ul></section>
   </main>`;
+}
+
+function dailyDebriefHtml(): string {
+  const day = sim!.mode.daily;
+  if (!day) return "";
+  const results = dailyResults();
+  const r = results[day];
+  const counted = r && dailyJustSaved;
+  return `<section class="block daily-result">
+    <h3>Daily challenge</h3>
+    ${
+      counted
+        ? `<p>This run counts for ${esc(day)}. You're on <strong>${dailyStreak(results, day)} ${dailyStreak(results, day) === 1 ? "day" : "days"} in a row</strong>.</p>`
+        : r
+          ? `<p>Today's result was already recorded: <strong>${r.score}%</strong>. This run doesn't change it.</p>`
+          : `<p>This run couldn't be saved in this browser.</p>`
+    }
+    ${r ? `<button class="btn small" data-daily-share>Copy result</button>` : ""}
+  </section>`;
 }
 
 function aiHtml(): string {
@@ -1074,8 +1514,15 @@ function bindDebrief(): void {
       setView("home");
     }),
   );
-  app.querySelector("[data-retry]")?.addEventListener("click", () => startScenario(sim!.scenario, sim!.team));
-  app.querySelector("[data-newrun-retry]")?.addEventListener("click", () => startScenario(applyTailoring(sim!.scenario, sim!.scenario.tailored, randomSeed()), sim!.team));
+  app.querySelector("[data-retry]")?.addEventListener("click", () => startScenario(sim!.scenario, sim!.team, sim!.mode));
+  app.querySelector("[data-newrun-retry]")?.addEventListener("click", () =>
+    startScenario(applyTailoring(sim!.scenario, sim!.scenario.tailored, randomSeed()), sim!.team, { ...sim!.mode, daily: undefined }),
+  );
+  app.querySelector<HTMLButtonElement>("[data-daily-share]")?.addEventListener("click", (e) => {
+    const day = sim!.mode.daily!;
+    const r = dailyResults()[day];
+    if (r) shareDaily(e.currentTarget as HTMLButtonElement, r, day);
+  });
   app.querySelector("[data-next]")?.addEventListener("click", () => {
     const next = scenarios[indexOfId(sim!.scenario) + 1];
     if (next) begin(withSaved(next), sim!.team.length > 0);
@@ -1108,6 +1555,55 @@ function bindDebrief(): void {
 
 // ---- main -----------------------------------------------------------------------
 
+// ---- theme ---------------------------------------------------------------------------
+
+type ThemePick = "system" | "light" | "dark";
+const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+function themePick(): ThemePick {
+  try {
+    const v = localStorage.getItem("ttxsim.theme");
+    return v === "light" || v === "dark" ? v : "system";
+  } catch {
+    return "system";
+  }
+}
+
+function applyTheme(): void {
+  const pick = themePick();
+  const dark = pick === "dark" || (pick === "system" && darkQuery.matches);
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+}
+
+darkQuery.addEventListener("change", applyTheme);
+
+const THEME_LABEL: Record<ThemePick, string> = { system: "Auto", light: "Light", dark: "Dark" };
+
+/** Every top bar gets the same theme button: Auto (follow the system), Light, Dark. */
+function addThemeButton(): void {
+  const bar = app.querySelector(".topbar");
+  if (!bar) return;
+  const pick = themePick();
+  const b = document.createElement("button");
+  b.className = "btn small theme-toggle";
+  b.type = "button";
+  b.textContent = THEME_LABEL[pick];
+  b.title = "Theme: Auto follows your system. Click to switch between Auto, Light and Dark.";
+  b.setAttribute("aria-label", `Theme: ${THEME_LABEL[pick]}. Click to change.`);
+  b.addEventListener("click", () => {
+    const next: ThemePick = pick === "system" ? "light" : pick === "light" ? "dark" : "system";
+    try {
+      localStorage.setItem("ttxsim.theme", next);
+    } catch {
+      // The choice then lasts for this page only.
+    }
+    applyTheme();
+    addThemeButton();
+  });
+  bar.querySelector(".theme-toggle")?.remove();
+  bar.appendChild(b);
+}
+
 function render(): void {
   if (view === "setup" && setupScenario) {
     app.innerHTML = renderSetup();
@@ -1119,12 +1615,15 @@ function render(): void {
     app.innerHTML = renderMap();
     bindMap();
   } else if (view === "play") {
+    const scroll = [...app.querySelectorAll<HTMLElement>(".inbox, .actions")].map((el) => el.scrollTop);
     app.innerHTML = renderPlay();
+    app.querySelectorAll<HTMLElement>(".inbox, .actions").forEach((el, i) => (el.scrollTop = scroll[i] ?? 0));
     bindPlay();
   } else {
     app.innerHTML = renderDebrief();
     bindDebrief();
   }
+  addThemeButton();
 }
 
 try {
